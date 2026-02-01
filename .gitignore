@@ -1,0 +1,40 @@
+# 🔒 Environment & Secrets
+.env
+.env.*
+*.env
+
+# 🔥 Firebase / Credentials
+serviceAccountKey.json
+firebase_key.json
+firebase_admin.json
+
+# 🐍 Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# 🧪 Virtual Environment
+venv/
+.venv/
+env/
+
+# 🖥️ OS Files
+.DS_Store
+Thumbs.db
+
+# 🧠 Streamlit Cache
+.streamlit/
+.cache/
+
+# 🧑‍💻 IDE / Editor
+.vscode/
+.idea/
+
+# 📦 Node (if any)
+node_modules/
+
+# 🗂️ Test / Temp
+tmp/
+temp/
