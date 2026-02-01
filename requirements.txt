@@ -8,7 +8,6 @@ Pyrebase4>=4.8.0
 firebase-admin>=6.4.0
 python-dotenv>=1.0.0
 duckduckgo-search>=5.0.0
-sqlite3
 uuid
 extra-streamlit-components>=0.1.71
 yfinance>=0.2.36
