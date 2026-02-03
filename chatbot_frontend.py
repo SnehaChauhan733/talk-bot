@@ -7,6 +7,10 @@ import extra_streamlit_components as stx
 import json
 import time
 
+# Firebase integration via backend
+from firebase_init import db
+
+
 # =================================================================
 # 1. Page Config & Custom Styling
 # =================================================================
@@ -71,6 +75,8 @@ cookie_manager = stx.CookieManager(key="talk_bot_cookie_mgr")
 
 # Attempt to restore session from cookies on first load
 if not st.session_state.get("authenticated"):
+    # Give the cookie manager a heartbeat to initialize (Crucial for Streamlit)
+    time.sleep(0.1) 
     try:
         user_data_str = cookie_manager.get("talk_bot_user")
         
@@ -81,8 +87,8 @@ if not st.session_state.get("authenticated"):
             st.session_state["user_email"] = user_data.get("user_email")
             st.session_state["user_display_name"] = user_data.get("user_display_name")
             st.session_state["show_auth"] = False
-    except Exception as e:
-        # Silently fail on cookie parse errors, but log to console if needed
+            st.rerun()
+    except Exception:
         pass
 
 # =================================================================
@@ -130,6 +136,10 @@ def login_page():
         st.session_state["last_choice"] = choice
 
     with st.container():
+        full_name = None
+        if choice == "Sign Up":
+            full_name = st.text_input("Full Name (e.g. Sneha Chauhan)", key="auth_name_input")
+        
         email = st.text_input("Email Address", key="auth_email_input")
         password = st.text_input("Password", type="password", key="auth_password_input") if choice != "Forgot Password?" else None
         
@@ -138,29 +148,28 @@ def login_page():
         with col1:
             if choice == "Login":
                 if st.button("Log In", use_container_width=True, type="primary", key="auth_login_btn"):
-                    st.session_state["auth_error"] = None  # Clear previous
+                    st.session_state["auth_error"] = None
                     res = sign_in(email, password)
                     if res["success"]:
                         st.session_state["authenticated"] = True
                         st.session_state["user_id"] = res["user"]["localId"]
                         st.session_state["user_email"] = email
-                        st.session_state["user_display_name"] = get_display_name(email)
                         
-                        # Set single consolidated cookie
+                        # Load profile from Firestore
+                        doc = db.collection("users").document(st.session_state["user_id"]).get()
+                        profile = doc.to_dict() if doc.exists else {}
+                        st.session_state["user_display_name"] = profile.get("display_name", get_display_name(email))
+                        
                         user_data = {
                             "user_id": st.session_state["user_id"],
                             "user_email": st.session_state["user_email"],
                             "user_display_name": st.session_state["user_display_name"]
                         }
                         cookie_manager.set("talk_bot_user", json.dumps(user_data))
-                        
                         st.session_state["show_auth"] = False
-                        st.success("Login successful! Redirecting...")
-                        time.sleep(0.5)
                         st.rerun()
                     else:
                         st.session_state["auth_error"] = res["error"]
-                        print(f"DEBUG: Auth Error -> {res['error']}")
                         st.rerun()
             
             elif choice == "Sign Up":
@@ -171,7 +180,10 @@ def login_page():
                         st.session_state["authenticated"] = True
                         st.session_state["user_id"] = res["user"]["localId"]
                         st.session_state["user_email"] = email
-                        st.session_state["user_display_name"] = get_display_name(email)
+                        st.session_state["user_display_name"] = full_name if full_name else get_display_name(email)
+                        
+                        # Save profile to Firestore
+                        manager.create_user(st.session_state["user_id"], email)
                         
                         user_data = {
                             "user_id": st.session_state["user_id"],
@@ -179,18 +191,14 @@ def login_page():
                             "user_display_name": st.session_state["user_display_name"]
                         }
                         cookie_manager.set("talk_bot_user", json.dumps(user_data))
-                        
                         st.session_state["show_auth"] = False
-                        st.success("Account created successfully! Redirecting...")
-                        time.sleep(0.5)
                         st.rerun()
                     else:
                         st.session_state["auth_error"] = res["error"]
-                        print(f"DEBUG: Signup Error -> {res['error']}")
                         st.rerun()
-                        
+            
             elif choice == "Forgot Password?":
-                if st.button("Send Reset Link", use_container_width=True, type="primary"):
+                if st.button("Send Reset Link", use_container_width=True, type="primary", key="auth_reset_btn"):
                     res = reset_password(email)
                     if res["success"]:
                         st.success("Password reset email sent!")
@@ -198,18 +206,9 @@ def login_page():
                         st.error(res["error"])
         
         with col2:
-            if choice in ["Login", "Sign Up"]:
-                from auth_helper import sign_in_with_google
-                if st.button("Continue with Google", use_container_width=True):
-                    res = sign_in_with_google()
-                    if res["success"]:
-                        # Implementation would handle successful Google login here
-                        pass
-                    else:
-                        st.info("Google Auth: " + res["error"])
+            pass # Reserved for future auth methods
 
 def main_chat_page():
-    # Load session state shortcuts
     user_id = st.session_state["user_id"]
 
     # ================= Sidebar Layout (ChatGPT Style) =================
@@ -228,10 +227,10 @@ def main_chat_page():
         st.subheader("📚 Conversations")
         
         if not st.session_state["authenticated"]:
-            st.info("Login to see your chat history.")
+            st.info("Log in to save and see your chat history.")
         else:
-            # Load threads from backend (filtered by user_id)
-            threads = manager.list_all_threads(user_id)
+            # Load threads from Firestore
+            threads = manager.list_chats(user_id)
             
             if not threads:
                 st.info("No previous chats found.")
@@ -242,75 +241,68 @@ def main_chat_page():
                     
                     with col1:
                         if st.button(
-                            f"💬 {chat['title']}", 
+                            f"💬 {chat.get('title', 'New Chat')}", 
                             key=f"thread_{chat['id']}", 
                             use_container_width=True,
                             type="secondary" if not is_active else "primary"
                         ):
                             st.session_state["thread_id"] = chat["id"]
-                            raw_messages = manager.get_session_history(chat["id"], user_id)
-                            processed_history = []
-                            for msg in raw_messages:
-                                if isinstance(msg, HumanMessage):
-                                    processed_history.append({"role": "user", "content": msg.content})
-                                elif isinstance(msg, AIMessage) and msg.content:
-                                    processed_history.append({"role": "assistant", "content": msg.content})
-                            st.session_state["message_history"] = processed_history
+                            st.session_state["message_history"] = [
+                                {"role": "user" if isinstance(m, HumanMessage) else "assistant", "content": m.content}
+                                for m in manager.get_messages(user_id, chat["id"])
+                            ]
                             st.rerun()
                     
                     with col2:
-                        # Delete confirmation using a small button that toggles a state
                         if st.button("🗑️", key=f"delete_btn_{chat['id']}", help="Delete Conversation"):
                             st.session_state["confirm_delete"] = chat["id"]
 
-                # Global confirmation dialog (if a thread is marked for deletion)
                 if "confirm_delete" in st.session_state and st.session_state["confirm_delete"]:
                     target_id = st.session_state["confirm_delete"]
                     st.warning(f"Delete this conversation?")
                     c1, c2 = st.columns(2)
                     with c1:
                         if st.button("OK ✅", key="confirm_ok", use_container_width=True):
-                            if manager.delete_thread(user_id, target_id):
-                                if st.session_state["thread_id"] == target_id:
-                                    st.session_state["thread_id"] = str(uuid.uuid4())
-                                    st.session_state["message_history"] = []
-                                st.session_state["confirm_delete"] = None
-                                st.rerun()
+                            # Delete Firestore document and subcollections
+                            chat_ref = db.collection("users").document(user_id).collection("chats").document(target_id)
+                            # Delete messages subcollection
+                            msgs = chat_ref.collection("messages").stream()
+                            for m in msgs:
+                                m.reference.delete()
+                            chat_ref.delete()
+                            
+                            if st.session_state["thread_id"] == target_id:
+                                st.session_state["thread_id"] = str(uuid.uuid4())
+                                st.session_state["message_history"] = []
+                            st.session_state["confirm_delete"] = None
+                            st.rerun()
                     with c2:
                         if st.button("Cancel ❌", key="confirm_cancel", use_container_width=True):
                             st.session_state["confirm_delete"] = None
                             st.rerun()
 
-        # --- 3. BOTTOM SECTION: User Context ---
-        # Fixed at the bottom of the sidebar
-        st.divider() 
+        # --- 3. BOTTOM SECTION: User Profile (ChatGPT Style) ---
+        # Fixed-ish at bottom using vertical space strategy
+        st.write("") # Spacer
+        st.write("") 
         
+        st.divider() 
         if st.session_state["authenticated"]:
-            cols = st.columns([1, 4])
-            with cols[0]:
-                st.markdown("👤")
-            with cols[1]:
-                st.markdown(f"**{st.session_state['user_display_name']}**")
-            
-            if st.button("Logout", use_container_width=True, type="secondary"):
+            st.markdown(f"👤 **{st.session_state['user_display_name']}**")
+            if st.button("Logout", use_container_width=True, type="secondary", key="logout_btn_sidebar"):
                 st.session_state["authenticated"] = False
                 st.session_state["user_id"] = "guest"
-                st.session_state["user_email"] = None
                 st.session_state["user_display_name"] = "Guest"
                 st.session_state["message_history"] = []
-                
-                # Clear cookies
-                cookie_manager.delete("talk_bot_user")
-                
+                cookies = cookie_manager.get_all()
+
+                if cookies and "talk_bot_user" in cookies:
+                    cookie_manager.delete("talk_bot_user")
+
                 st.rerun()
         else:
-            cols = st.columns([1, 4])
-            with cols[0]:
-                st.markdown("👤")
-            with cols[1]:
-                st.markdown("**Guest**")
-            
-            if st.button("Login", use_container_width=True, type="primary"):
+            st.markdown("👤 **Guest User**")
+            if st.button("Login / Sign Up", use_container_width=True, type="primary", key="login_btn_sidebar"):
                 st.session_state["show_auth"] = True
                 st.rerun()
 
@@ -332,6 +324,11 @@ def main_chat_page():
             # Optionally preserve the input in session state to resubmit after login
             # But per requirements: "Do NOT process the message"
         else:
+            # Create a new chat document in Firestore if this is the first message
+            if not st.session_state["message_history"]:
+                new_chat_id = manager.new_chat(user_id)
+                st.session_state["thread_id"] = new_chat_id
+
             # 1. Update UI with User Message
             st.session_state["message_history"].append({"role": "user", "content": user_input})
             with st.chat_message("user"):
@@ -344,11 +341,16 @@ def main_chat_page():
             status_placeholder = st.empty()
             
             try:
+                # 0. Fetch history for conversational memory
+                history = manager.get_messages(user_id, st.session_state["thread_id"])
+                
                 # Thread isolation logic
                 # Namespacing thread_id with user_id
                 namespaced_thread = f"{user_id}_{st.session_state['thread_id']}"
                 config = {"configurable": {"thread_id": namespaced_thread}}
-                input_data = {"messages": [HumanMessage(content=user_input)]}
+                
+                # Pass full history + current message to LangGraph
+                input_data = {"messages": history + [HumanMessage(content=user_input)]}
 
                 for chunk, metadata in manager.graph.stream(
                     input_data, 
@@ -377,6 +379,9 @@ def main_chat_page():
                     st.session_state["message_history"].append(
                         {"role": "assistant", "content": full_response_text}
                     )
+                    # Manually save to Firestore
+                    manager.add_message(user_id, st.session_state["thread_id"], "user", user_input)
+                    manager.add_message(user_id, st.session_state["thread_id"], "assistant", full_response_text)
                 
                 # Refresh sidebar for new titles
                 if len(st.session_state["message_history"]) <= 2:

@@ -1,20 +1,20 @@
-# chatbot_backend.py
-
 import os
-import sqlite3
 import requests
 import yfinance as yf
 from typing import TypedDict, Annotated, List, Optional
+from datetime import datetime
 from dotenv import load_dotenv
 
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_openai import ChatOpenAI
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import tool
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
+
+# Import clean Firebase integration
+from firebase_init import db, create_user_if_not_exists, create_new_chat, save_message, fetch_user_chats, fetch_chat_messages
 
 # -------------------
 # Configuration
@@ -57,19 +57,15 @@ def calculator(first_num: float, second_num: float, operation: str) -> str:
 def get_stock_price(symbol: str) -> str:
     """
     Fetch the latest stock price, currency, and company name for a given ticker symbol.
-    Example symbols: 'AAPL', 'GOOGL', 'TSLA', 'MSFT', 'AMZN'
     """
     try:
         ticker = yf.Ticker(symbol.upper())
-        # Use fast_info or info (fast_info is safer for some attributes)
         info = ticker.info
         
-        # Check if we got valid data
-        if not info or 'regularMarketPrice' not in info and 'currentPrice' not in info:
-            # Fallback check
+        if not info or ('regularMarketPrice' not in info and 'currentPrice' not in info):
             hist = ticker.history(period="1d")
             if hist.empty:
-                return f"Error: Stock data not found for symbol '{symbol.upper()}'. Please ensure it is a valid ticker."
+                return f"Error: Stock data not found for symbol '{symbol.upper()}'."
             price = hist['Close'].iloc[-1]
             currency = info.get('currency', 'USD')
             name = info.get('longName', symbol.upper())
@@ -87,8 +83,7 @@ def get_stock_price(symbol: str) -> str:
 # -------------------
 
 class ChatManager:
-    def __init__(self, db_path: str = "chatbot.db"):
-        self.db_path = db_path
+    def __init__(self):
         self._init_llm()
         self._init_graph()
 
@@ -107,7 +102,6 @@ class ChatManager:
         """Build the LangGraph conversation orchestration."""
         workflow = StateGraph(ChatState)
 
-        # Define nodes
         def call_model(state: ChatState):
             return {"messages": [self.llm_with_tools.invoke(state["messages"])]}
 
@@ -116,83 +110,35 @@ class ChatManager:
         workflow.add_node("agent", call_model)
         workflow.add_node("tools", tool_node)
 
-        # Set entry point
         workflow.add_edge(START, "agent")
-
-        # Conditional edges for tool calling
         workflow.add_conditional_edges("agent", tools_condition)
-
-        # Add loop back to agent after tool execution
         workflow.add_edge("tools", "agent")
 
-        # Persistence
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.checkpointer = SqliteSaver(self.conn)
-        self.graph = workflow.compile(checkpointer=self.checkpointer)
+        self.graph = workflow.compile()
 
-    def get_session_history(self, thread_id: str, user_id: str) -> List[BaseMessage]:
-        """Retrieve full message history for a specific thread, scoped to a user."""
-        try:
-            # Ensure thread_id is correctly namespaced if not already
-            namespaced_thread = f"{user_id}_{thread_id}" if not thread_id.startswith(f"{user_id}_") else thread_id
-            state = self.graph.get_state({"configurable": {"thread_id": namespaced_thread}})
-            return state.values.get("messages", [])
-        except Exception:
-            return []
+    # Wrap Firestore functions for ChatManager
+    def create_user(self, user_id, email):
+        create_user_if_not_exists(user_id, email)
 
-    def list_all_threads(self, user_id: str) -> List[dict]:
-        """
-        Retrieves valid thread IDs for a specific user.
-        Threads are expected to be prefixed with '{user_id}_'.
-        """
-        threads = []
-        try:
-            cursor = self.conn.cursor()
-            # Find threads that start with the user_id prefix
-            # Note: Underscore is a wildcard in SQL LIKE, so we escape it
-            query = "SELECT DISTINCT thread_id FROM checkpoints WHERE thread_id LIKE ? ESCAPE '\\' ORDER BY thread_id DESC"
-            cursor.execute(query, (f"{user_id}\\_%",))
-            thread_ids = [row[0] for row in cursor.fetchall()]
+    def new_chat(self, user_id):
+        return create_new_chat(user_id)
 
-            for tid in thread_ids:
-                msgs = self.get_session_history(tid, user_id)
-                if msgs:
-                    # Strip user_id prefix for the UI internal ID
-                    display_id = tid.replace(f"{user_id}_", "", 1)
-                    
-                    # Find first human message for the title
-                    title = "New Chat"
-                    for m in msgs:
-                        if isinstance(m, HumanMessage):
-                            title = m.content[:40] + ("..." if len(m.content) > 40 else "")
-                            break
-                    threads.append({"id": display_id, "title": title})
-        except Exception as e:
-            print(f"Error listing threads for user {user_id}: {e}")
-        
-        return threads
+    def add_message(self, user_id, chat_id, role, content):
+        save_message(user_id, chat_id, role, content)
 
-    def delete_thread(self, user_id: str, display_id: str) -> bool:
-        """
-        Permanently delete a conversation thread and its history.
-        """
-        try:
-            # Reconstruct the namespaced thread_id
-            namespaced_thread = f"{user_id}_{display_id}"
-            cursor = self.conn.cursor()
-            
-            # Delete from all relevant LangGraph tables
-            cursor.execute("DELETE FROM checkpoints WHERE thread_id = ?", (namespaced_thread,))
-            cursor.execute("DELETE FROM checkpoint_blobs WHERE thread_id = ?", (namespaced_thread,))
-            cursor.execute("DELETE FROM checkpoint_writes WHERE thread_id = ?", (namespaced_thread,))
-            
-            self.conn.commit()
-            return True
-        except Exception as e:
-            print(f"Error deleting thread {display_id} for user {user_id}: {e}")
-            return False
+    def list_chats(self, user_id):
+        return fetch_user_chats(user_id)
 
-# Initialize singleton instance for the app
+    def get_messages(self, user_id, chat_id):
+        raw_msgs = fetch_chat_messages(user_id, chat_id)
+        formatted = []
+        for m in raw_msgs:
+            if m["role"] == "user":
+                formatted.append(HumanMessage(content=m["content"]))
+            elif m["role"] == "assistant":
+                formatted.append(AIMessage(content=m["content"]))
+        return formatted
+
+# Initialize singleton
 manager = ChatManager()
 chatbot = manager.graph
-

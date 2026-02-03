@@ -38,3 +38,8 @@ node_modules/
 # 🗂️ Test / Temp
 tmp/
 temp/
+
+firebase_key.json
+
+# 🔐 Streamlit Secrets
+.streamlit/secrets.toml
